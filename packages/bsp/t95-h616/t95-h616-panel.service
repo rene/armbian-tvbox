@@ -1,0 +1,10 @@
+[Unit]
+Description=T95 H616 front panel clock
+After=systemd-modules-load.service time-sync.target
+
+[Service]
+ExecStart=/usr/sbin/t95-h616-panel
+Restart=on-failure
+
+[Install]
+WantedBy=multi-user.target

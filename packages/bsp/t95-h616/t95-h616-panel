@@ -1,0 +1,63 @@
+#!/bin/sh
+# SPDX-License-Identifier: GPL-2.0-or-later
+#
+# T95 H616 front panel (FD6551, tm16xx driver): show the time,
+# blink the colon, and light the LAN, WiFi and USB icons.
+
+LEDS=/sys/class/leds
+PANEL=$LEDS/display
+
+# icon <name> <attribute> <value>
+icon() {
+	[ -w "$LEDS/display::$1/$2" ] && echo "$3" > "$LEDS/display::$1/$2"
+}
+
+# netdev_icon <name> <interface>: on while the interface has a link
+netdev_icon() {
+	icon "$1" trigger netdev || return
+	icon "$1" device_name "$2"
+	icon "$1" link 1
+}
+
+start() {
+	# Writing a trigger name does not load the trigger module
+	modprobe -q ledtrig-usbport
+	cat "$PANEL/max_brightness" > "$PANEL/brightness"
+	netdev_icon lan end0
+	netdev_icon wlan wlan0
+	if icon usb trigger usbport; then
+		for port in "$LEDS"/display::usb/ports/*; do
+			[ -e "$port" ] && echo 1 > "$port"
+		done
+	fi
+	if icon colon trigger timer; then
+		icon colon delay_on 500
+		icon colon delay_off 500
+	fi
+}
+
+stop() {
+	for led in "$LEDS"/display::*; do
+		echo none > "$led/trigger"
+		echo 0 > "$led/brightness"
+	done
+	echo > "$PANEL/message"
+	echo 0 > "$PANEL/brightness"
+}
+
+# The driver can bind after this service starts
+i=0
+while [ ! -w "$PANEL/message" ]; do
+	i=$((i + 1))
+	[ "$i" -gt 30 ] && { echo "no front panel at $PANEL" >&2; exit 1; }
+	sleep 1
+done
+
+trap 'stop; exit 0' INT TERM
+start
+while :; do
+	date +%H%M > "$PANEL/message"
+	# Wake at the start of the next minute
+	sleep $((60 - $(date +%-S))) &
+	wait $!
+done

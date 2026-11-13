@@ -1,0 +1,253 @@
+From e55c37be24cf2a201349a8dfc8ee9af0d7066bd3 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Ren=C3=AA=20de=20Souza=20Pinto?= <rene@renesp.com.br>
+Date: Wed, 11 Nov 2026 07:53:24 +0100
+Subject: [PATCH] sunxi: read factory MAC addresses from Allwinner secure
+ storage
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Allwinner Android firmware keeps the factory MAC addresses in "secure
+storage", a raw area at 6 MiB of the eMMC user partition. Add an option
+to set ethaddr from its "mac" item and eth1addr from its "wifi_mac"
+item, so Linux gets the same addresses as the stock firmware through
+the ethernet0/ethernet1 aliases. Each item is checked by its magic and
+CRC32, falling back to the backup copy.
+
+Without it, ethaddr comes from the SID and eth1addr is taken by the USB
+gadget's fixed address (de:ad:be:ef:00:01), which ends up on the WiFi
+node.
+
+Signed-off-by: Renê de Souza Pinto <rene@renesp.com.br>
+---
+ arch/arm/mach-sunxi/Kconfig  |  11 +++
+ board/sunxi/Makefile         |   1 +
+ board/sunxi/board.c          |   6 ++
+ board/sunxi/secure_storage.c | 157 +++++++++++++++++++++++++++++++++++
+ 4 files changed, 175 insertions(+)
+ create mode 100644 board/sunxi/secure_storage.c
+
+diff --git a/arch/arm/mach-sunxi/Kconfig b/arch/arm/mach-sunxi/Kconfig
+index b0c5d3c..2d79c60 100644
+--- a/arch/arm/mach-sunxi/Kconfig
++++ b/arch/arm/mach-sunxi/Kconfig
+@@ -1236,6 +1236,17 @@ config BLUETOOTH_DT_DEVICE_FIXUP
+ 	  The used address is "bdaddr" if set, and "ethaddr" with the LSB
+ 	  flipped elsewise.
+ 
++config SUNXI_SECURE_STORAGE_MAC
++	bool "Read MAC addresses from Allwinner secure storage on eMMC"
++	depends on MMC && NET
++	help
++	  Allwinner Android firmware stores the factory MAC addresses in
++	  "secure storage", a raw area at 6 MiB of the eMMC user partition.
++	  Select this option to set ethaddr from its "mac" item and
++	  eth1addr from its "wifi_mac" item, unless the environment already
++	  has them. They are passed to the kernel through the ethernet0 and
++	  ethernet1 device tree aliases.
++
+ config CHIP_DIP_SCAN
+ 	bool "Enable DIPs detection for CHIP board"
+ 	select SUPPORT_EXTENSION_SCAN
+diff --git a/board/sunxi/Makefile b/board/sunxi/Makefile
+index ee82493..e14d4b9 100644
+--- a/board/sunxi/Makefile
++++ b/board/sunxi/Makefile
+@@ -7,6 +7,7 @@
+ # (C) Copyright 2000-2003
+ # Wolfgang Denk, DENX Software Engineering, wd@denx.de.
+ obj-y	+= board.o
++obj-$(CONFIG_$(PHASE_)SUNXI_SECURE_STORAGE_MAC)	+= secure_storage.o
+ obj-$(CONFIG_SUN7I_GMAC)	+= gmac.o
+ obj-$(CONFIG_MACH_SUN4I)	+= dram_sun4i_auto.o
+ obj-$(CONFIG_MACH_SUN5I)	+= dram_sun5i_auto.o
+diff --git a/board/sunxi/board.c b/board/sunxi/board.c
+index 5fef0e8..a55970e 100644
+--- a/board/sunxi/board.c
++++ b/board/sunxi/board.c
+@@ -839,6 +839,8 @@ static bool get_unique_sid(unsigned int *sid)
+  * Note this function gets called multiple times.
+  * It must not make any changes to env variables which already exist.
+  */
++void sunxi_secure_storage_setup_mac(void);
++
+ static void setup_environment(const void *fdt)
+ {
+ 	char serial_string[17] = { 0 };
+@@ -847,6 +849,10 @@ static void setup_environment(const void *fdt)
+ 	char ethaddr[16];
+ 	int i;
+ 
++	/* Factory MACs take precedence over the SID-based ones below */
++	if (IS_ENABLED(CONFIG_SUNXI_SECURE_STORAGE_MAC))
++		sunxi_secure_storage_setup_mac();
++
+ 	if (!get_unique_sid(sid))
+ 		return;
+ 
+diff --git a/board/sunxi/secure_storage.c b/board/sunxi/secure_storage.c
+new file mode 100644
+index 0000000..9bbb2bb
+--- /dev/null
++++ b/board/sunxi/secure_storage.c
+@@ -0,0 +1,157 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Read the factory MAC addresses from Allwinner "secure storage".
++ *
++ * Allwinner's Android firmware keeps per-unit data (MAC addresses, serial
++ * numbers, keys) in a raw area of the eMMC user partition at 6 MiB, outside
++ * any partition. It is not encrypted. Layout:
++ *
++ *   6 MiB + 0x0000   item map ("name:len\0name:len\0..."), backup at +0x1000
++ *   6 MiB + n*8 KiB  item n (n >= 1), 4 KiB each, backup at +4 KiB
++ *
++ * Each item (Allwinner store_object_t, little endian):
++ *   0x000 magic 0x17253948
++ *   0x004 id
++ *   0x008 name[64]
++ *   0x048 re_encrypt, version, reserved[4]
++ *   0x060 actual_len
++ *   0x064 data[0xc00]
++ *   0xc64 crc32 of bytes 0x000..0xc63
++ *
++ * The "mac" item becomes ethaddr and "wifi_mac" becomes eth1addr, unless
++ * those are already set in the environment.
++ */
++
++#include <blk.h>
++#include <env.h>
++#include <log.h>
++#include <memalign.h>
++#include <mmc.h>
++#include <net.h>
++#include <linux/string.h>
++#include <linux/types.h>
++#include <u-boot/crc.h>
++#include <asm/unaligned.h>
++
++#define SS_START		(6 * 1024 * 1024)
++#define SS_ITEM_SIZE		4096
++#define SS_ITEM_STRIDE		(2 * SS_ITEM_SIZE)
++#define SS_MAX_ITEMS		32
++
++#define SS_MAGIC		0x17253948
++#define SS_OFF_NAME		0x008
++#define SS_NAME_LEN		64
++#define SS_OFF_LEN		0x060
++#define SS_OFF_DATA		0x064
++#define SS_MAX_DATA		0xc00
++#define SS_OFF_CRC		(SS_OFF_DATA + SS_MAX_DATA)
++
++static const struct {
++	const char *item;
++	const char *env;
++} ss_macs[] = {
++	{ "mac",	"ethaddr" },
++	{ "wifi_mac",	"eth1addr" },
++};
++
++static bool ss_item_valid(const u8 *buf)
++{
++	u32 len = get_unaligned_le32(buf + SS_OFF_LEN);
++
++	if (get_unaligned_le32(buf) != SS_MAGIC || len > SS_MAX_DATA)
++		return false;
++
++	return crc32(0, buf, SS_OFF_CRC) == get_unaligned_le32(buf + SS_OFF_CRC);
++}
++
++/* Read one 4 KiB copy; returns true if it is a valid item. */
++static bool ss_read(struct blk_desc *desc, ulong offset, u8 *buf)
++{
++	lbaint_t blk = offset / desc->blksz;
++	lbaint_t cnt = SS_ITEM_SIZE / desc->blksz;
++
++	if (blk_dread(desc, blk, cnt, buf) != cnt)
++		return false;
++
++	return ss_item_valid(buf);
++}
++
++static void ss_use_item(const u8 *buf)
++{
++	char name[SS_NAME_LEN + 1], str[ARP_HLEN_ASCII + 1];
++	u32 len = get_unaligned_le32(buf + SS_OFF_LEN);
++	u8 mac[ARP_HLEN];
++	int i;
++
++	memcpy(name, buf + SS_OFF_NAME, SS_NAME_LEN);
++	name[SS_NAME_LEN] = '\0';
++
++	for (i = 0; i < ARRAY_SIZE(ss_macs); i++) {
++		if (strcmp(name, ss_macs[i].item))
++			continue;
++
++		if (len != ARP_HLEN_ASCII || env_get(ss_macs[i].env))
++			return;
++
++		memcpy(str, buf + SS_OFF_DATA, ARP_HLEN_ASCII);
++		str[ARP_HLEN_ASCII] = '\0';
++		string_to_enetaddr(str, mac);
++		if (!is_valid_ethaddr(mac)) {
++			log_warning("secure storage: invalid %s '%s'\n", name, str);
++			return;
++		}
++
++		eth_env_set_enetaddr(ss_macs[i].env, mac);
++		log_debug("secure storage: %s=%pM\n", ss_macs[i].env, mac);
++		return;
++	}
++}
++
++static int ss_scan(struct blk_desc *desc)
++{
++	ALLOC_CACHE_ALIGN_BUFFER(u8, buf, SS_ITEM_SIZE);
++	int n, found = 0;
++
++	for (n = 1; n <= SS_MAX_ITEMS; n++) {
++		ulong off = SS_START + n * SS_ITEM_STRIDE;
++
++		if (!ss_read(desc, off, buf) &&
++		    !ss_read(desc, off + SS_ITEM_SIZE, buf))
++			break;
++
++		ss_use_item(buf);
++		found++;
++	}
++
++	return found;
++}
++
++void sunxi_secure_storage_setup_mac(void)
++{
++	static bool done;
++	struct blk_desc *desc;
++	struct mmc *mmc;
++	int i;
++
++	if (done)
++		return;
++	done = true;
++
++	/*
++	 * Only eMMC has secure storage; SD cards are skipped. Scan from the
++	 * last device: the eMMC is usually mmc2, and this avoids probing an
++	 * SDIO slot (mmc1) when the eMMC is found first.
++	 */
++	for (i = get_mmc_num() - 1; i >= 0; i--) {
++		mmc = find_mmc_device(i);
++		if (!mmc || mmc_init(mmc) || IS_SD(mmc))
++			continue;
++
++		desc = mmc_get_blk_desc(mmc);
++		if (!desc || blk_dselect_hwpart(desc, 0))
++			continue;
++
++		if (ss_scan(desc) > 0)
++			return;
++	}
++}
+-- 
+2.53.0
+

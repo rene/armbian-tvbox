@@ -1,0 +1,37 @@
+# T95 H616 TV box remote control - receiver: sunxi-ir (PH10)
+# Box buttons: extended NEC, address 0x02fe (Android DT: ir_addr_code 0xfe02, power 0x40).
+# The blue "TV" buttons send JVC codes for the television and are deliberately not mapped:
+#   TV power 0x317, TV vol+ 0x31e, TV vol- 0x31f, TV mute 0x31c, TV input 0x319
+[[protocols]]
+name = "t95-h616"
+protocol = "nec"
+variant = "necx"
+[protocols.scancodes]
+0x2fe40 = "KEY_POWER"
+0x2fe16 = "KEY_UP"
+0x2fe1a = "KEY_DOWN"
+0x2fe51 = "KEY_LEFT"
+0x2fe50 = "KEY_RIGHT"
+0x2fe13 = "KEY_OK"
+0x2fe19 = "KEY_BACK"
+0x2fe11 = "KEY_HOMEPAGE"
+0x2fe00 = "KEY_MENU"
+0x2fe18 = "KEY_VOLUMEUP"
+0x2fe10 = "KEY_VOLUMEDOWN"
+0x2fe01 = "KEY_0"
+0x2fe4e = "KEY_1"
+0x2fe0d = "KEY_2"
+0x2fe0c = "KEY_3"
+0x2fe4a = "KEY_4"
+0x2fe09 = "KEY_5"
+0x2fe08 = "KEY_6"
+0x2fe46 = "KEY_7"
+0x2fe05 = "KEY_8"
+0x2fe04 = "KEY_9"
+0x2fe4c = "KEY_PROG1"        # diagonal arrow (mouse mode on Android)
+0x2fe0f = "KEY_APPSELECT"    # APP
+0x2fe43 = "KEY_MEDIA"        # KD (Kodi)
+0x2fe4b = "KEY_REWIND"       # <<
+0x2fe4f = "KEY_FASTFORWARD"  # >>
+0x2fe41 = "KEY_WWW"          # globe
+0x2fe42 = "KEY_BACKSPACE"

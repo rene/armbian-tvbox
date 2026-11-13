@@ -1,0 +1,63 @@
+# Allwinner H616 quad core 4GB RAM 64GB eMMC 100M Ethernet XR819 WiFi TV box
+BOARD_NAME="T95 H616"
+BOARD_VENDOR="allwinner"
+BOARDFAMILY="sun50iw9"
+BOARD_MAINTAINER="rene"
+INTRODUCED="2020"
+BOOTCONFIG="tanix_tx6s_defconfig"
+BOOT_FDT_FILE="allwinner/sun50i-h616-t95.dtb"
+BOOT_LOGO="desktop"
+OVERLAY_PREFIX="sun50i-h616"
+KERNEL_TARGET="current"
+KERNEL_TEST_TARGET="current"
+FORCE_BOOTSCRIPT_UPDATE="yes"
+PACKAGE_LIST_BOARD="ir-keytable"
+
+# The factory MAC addresses are in the Allwinner "secure storage" on the eMMC
+# (6 MiB, items "mac" and "wifi_mac"). U-Boot reads them and passes them to the
+# kernel through the ethernet0/ethernet1 aliases.
+function post_config_uboot_target__t95_h616_secure_storage_mac() {
+	display_alert "$BOARD" "Enabling MAC addresses from the Allwinner secure storage" "info"
+	run_host_command_logged scripts/config --enable CONFIG_SUNXI_SECURE_STORAGE_MAC
+}
+
+# Front panel clock with LAN, WiFi and USB icons (tm16xx driver)
+function post_family_tweaks_bsp__t95_h616_panel() {
+	: "${destination:?destination is not set}"
+	display_alert "$BOARD" "Installing the front panel clock" "info"
+	run_host_command_logged install -D -m 755 "${SRC}/packages/bsp/t95-h616/t95-h616-panel" \
+		"${destination}/usr/sbin/t95-h616-panel"
+	run_host_command_logged install -D -m 644 "${SRC}/packages/bsp/t95-h616/t95-h616-panel.service" \
+		"${destination}/usr/lib/systemd/system/t95-h616-panel.service"
+}
+
+function post_family_tweaks__t95_h616_panel() {
+	display_alert "$BOARD" "Enabling the front panel clock" "info"
+	chroot_sdcard systemctl --no-reload enable t95-h616-panel.service
+}
+
+# Disable suspend: the box cannot wake up again (no system suspend in TF-A
+# for the H616, no wakeup source in s2idle)
+function post_family_tweaks_bsp__t95_h616_no_suspend() {
+	: "${destination:?destination is not set}"
+	display_alert "$BOARD" "Disabling suspend and hibernation" "info"
+	run_host_command_logged install -D -m 644 "${SRC}/packages/bsp/t95-h616/t95-h616-no-suspend.conf" \
+		"${destination}/usr/lib/systemd/sleep.conf.d/t95-h616-no-suspend.conf"
+}
+
+# Keymap for the remote control
+function post_family_tweaks_bsp__t95_h616_ir_keymap() {
+	: "${destination:?destination is not set}"
+	display_alert "$BOARD" "Installing the IR remote keymap" "info"
+	run_host_command_logged install -D -m 644 "${SRC}/packages/bsp/t95-h616/t95-h616.toml" \
+		"${destination}/etc/rc_keymaps/t95-h616.toml"
+}
+
+# Load the keymap through ir-keytable's udev rule
+function post_family_tweaks__t95_h616_ir_keymap() {
+	local rc_maps="${SDCARD}/etc/rc_maps.cfg"
+	[[ -f "${rc_maps}" ]] || return 0
+	grep -q "^sunxi-ir" "${rc_maps}" && return 0
+	display_alert "$BOARD" "Enabling the IR remote keymap" "info"
+	sed -i '1i # T95 H616 remote control\nsunxi-ir\t*\t/etc/rc_keymaps/t95-h616.toml' "${rc_maps}"
+}
