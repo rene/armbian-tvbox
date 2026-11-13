@@ -1,0 +1,230 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Renê de Souza Pinto <rene@renesp.com.br>
+Date: Mon, 9 Nov 2026 20:45:18 +0100
+Subject: net: phy: ac300: enable the PHY over I2C when an AC300 I2C node is given
+
+On the Allwinner H616 (T95 TV box) the in-package AC300 powers up with its
+SYS_CONTROL register cleared, i.e. the whole chip held in reset. Its
+configuration registers are not reachable on MDIO address 16 there, so the
+MDIO-only enable sequence of this driver has no effect: MDIO reads return 0,
+the PHY never drives the RMII reference clock and the EMAC cannot leave reset.
+
+The vendor BSP (drivers/net/phy/sunxi-ephy.c, acx00) enables the PHY over the
+AC300's I2C interface (TWI3 on PA10/PA11, address 0x10). Do the same when the
+PHY node carries an "allwinner,ac300-i2c" phandle to that I2C device:
+
+ - probe: release the chip reset (SYS_CONTROL 0 -> 1)
+ - enable (probe, soft_reset, resume): hold the PHY in reset, enable the MII
+   and LED pads, program EPHY_CTL (RMII select, 24 MHz clock, LED polarity,
+   PHY address, eFuse calibration + 3), release the PHY reset
+ - disable (remove, suspend): EPHY shutdown and PHY reset
+
+Register map as in the AC200 (drv-mfd-ac200-add-ephy-syscon.patch). The
+XMII_SEL (RMII) bit is required: without it the link comes up but no frames
+are received. Also match "allwinner,sun50i-h616-ac300-ephy".
+
+Without the phandle the driver behaves as before.
+
+Tested on a T95 (H616): 100 Mbit/s full duplex, ~10.8 MB/s down / 10.2 MB/s up,
+stable across repeated interface down/up and reboots.
+
+Signed-off-by: Renê de Souza Pinto <rene@renesp.com.br>
+---
+diff --git a/drivers/net/phy/ac300-phy.c b/drivers/net/phy/ac300-phy.c
+--- a/drivers/net/phy/ac300-phy.c
++++ b/drivers/net/phy/ac300-phy.c
+@@ -8,6 +8,7 @@
+  */
+ 
+ #include <linux/clk.h>
++#include <linux/i2c.h>
+ #include <linux/kernel.h>
+ #include <linux/module.h>
+ #include <linux/phy.h>
+@@ -64,19 +65,104 @@
+ #define AC300_REG06_LED_POL		BIT(1)
+ #define AC300_REG06_SHUTDOWN		BIT(0)
+ 
++/*
++ * AC300 system registers reached over I2C (same map as the AC200). On the H616
++ * the in-package AC300 is reached on TWI3, address 0x10; its configuration
++ * registers do not exist on MDIO address 16 there, and the chip comes out of
++ * power-on held in reset. 16-bit register addresses: the high byte is written
++ * (as a 16-bit value) to the page register 0xfe; values are big-endian.
++ */
++#define AC300_I2C_PAGE_REG		0xfe
++#define AC300_I2C_SYS_CONTROL		0x0002
++#define AC300_I2C_EPHY_CTL0		0x0014
++#define AC300_I2C_EPHY_RESET_INVALID	BIT(0)
++#define AC300_I2C_EPHY_SYSCLK_GATING	BIT(1)
++#define AC300_I2C_EPHY_CTL1		0x0016
++#define AC300_I2C_EPHY_MII_IO_EN	BIT(0)
++#define AC300_I2C_EPHY_LNK_LED_IO_EN	BIT(1)
++#define AC300_I2C_EPHY_SPD_LED_IO_EN	BIT(2)
++#define AC300_I2C_EPHY_DPX_LED_IO_EN	BIT(3)
++#define AC300_I2C_EPHY_CTL		0x6000
++#define AC300_I2C_EPHY_SHUTDOWN		BIT(0)
++#define AC300_I2C_EPHY_LED_POL		BIT(1)
++#define AC300_I2C_EPHY_CLK_SEL_24M	BIT(2)
++#define AC300_I2C_EPHY_ADDR(x)		(((x) & 0x1f) << 4)
++#define AC300_I2C_EPHY_XMII_SEL		BIT(11)
++#define AC300_I2C_EPHY_CALIB(x)		(((x) & 0xf) << 12)
++
+ struct ac300_phy_priv {
+ 	struct clk *ephy_clk;
+ 	struct clk *pwm_clk;
++	struct i2c_client *i2c;
+ 	u16 caldata;
+ };
+ 
++static int ac300_i2c_write(struct ac300_phy_priv *priv, u16 reg, u16 val)
++{
++	int ret;
++
++	ret = i2c_smbus_write_word_swapped(priv->i2c, AC300_I2C_PAGE_REG, reg >> 8);
++	if (ret)
++		return ret;
++	return i2c_smbus_write_word_swapped(priv->i2c, reg & 0xff, val);
++}
++
++static int ac300_i2c_enable(struct phy_device *phydev)
++{
++	struct ac300_phy_priv *priv = phydev->priv;
++	u16 ctl;
++	int ret;
++
++	ctl = AC300_I2C_EPHY_CALIB(priv->caldata + 3) |
++	      AC300_I2C_EPHY_ADDR(phydev->mdio.addr) |
++	      AC300_I2C_EPHY_LED_POL | AC300_I2C_EPHY_CLK_SEL_24M;
++	/* EMAC1 talks RMII to the in-package AC300; only plain MII clears the bit */
++	if (phydev->interface != PHY_INTERFACE_MODE_MII)
++		ctl |= AC300_I2C_EPHY_XMII_SEL;
++
++	/* EPHY_CTL must be written while the PHY is held in reset */
++	ret = ac300_i2c_write(priv, AC300_I2C_EPHY_CTL0, 0);
++	if (ret)
++		return ret;
++	ret = ac300_i2c_write(priv, AC300_I2C_EPHY_CTL1,
++			      AC300_I2C_EPHY_MII_IO_EN | AC300_I2C_EPHY_LNK_LED_IO_EN |
++			      AC300_I2C_EPHY_SPD_LED_IO_EN | AC300_I2C_EPHY_DPX_LED_IO_EN);
++	if (ret)
++		return ret;
++	ret = ac300_i2c_write(priv, AC300_I2C_EPHY_CTL, ctl);
++	if (ret)
++		return ret;
++	ret = ac300_i2c_write(priv, AC300_I2C_EPHY_CTL0,
++			      AC300_I2C_EPHY_RESET_INVALID | AC300_I2C_EPHY_SYSCLK_GATING);
++	if (ret)
++		return ret;
++	msleep(50);
++
++	return 0;
++}
++
++static int ac300_i2c_disable(struct phy_device *phydev)
++{
++	struct ac300_phy_priv *priv = phydev->priv;
++	int ret;
++
++	ret = ac300_i2c_write(priv, AC300_I2C_EPHY_CTL, AC300_I2C_EPHY_SHUTDOWN);
++	if (ret)
++		return ret;
++	return ac300_i2c_write(priv, AC300_I2C_EPHY_CTL0, 0);
++}
++
+ static int ac300_phy_disable(struct phy_device *phydev)
+ {
++	struct ac300_phy_priv *priv = phydev->priv;
+ 	struct mii_bus *bus = phydev->mdio.bus;
+ 	int cfg_addr = 16 + phydev->mdio.addr;
+ 	u16 val;
+ 	int ret;
+ 
++	if (priv->i2c)
++		return ac300_i2c_disable(phydev);
++
+ 	val = 0x1f00 | FIELD_PREP(AC300_REG00_EPHY_CLK_SEL_MASK, AC300_REG00_EPHY_CLK_SEL_24M);
+ 	ret = mdiobus_write(bus, cfg_addr, 0x00, val);
+ 	if (ret)
+@@ -97,6 +183,9 @@
+ 	u16 val;
+ 	int ret;
+ 
++	if (priv->i2c)
++		return ac300_i2c_enable(phydev);
++
+ 	/* Step 1: release reset */
+ 	val = 0x1f00 | FIELD_PREP(AC300_REG00_EPHY_CLK_SEL_MASK, AC300_REG00_EPHY_CLK_SEL_24M) |
+ 	      AC300_REG00_EPHY_RESET_INVALID | AC300_REG00_CHIP_RESET;
+@@ -232,8 +321,10 @@
+ 	struct device *dev = &phydev->mdio.dev;
+ 	struct ac300_phy_priv *priv;
+ 	struct nvmem_cell *calcell;
++	struct device_node *i2c_np;
+ 	u16 *caldata;
+ 	size_t callen;
++	int ret;
+ 
+ 	priv = devm_kzalloc(dev, sizeof(*priv), GFP_KERNEL);
+ 	if (!priv)
+@@ -241,6 +332,16 @@
+ 
+ 	phydev->priv = priv;
+ 
++	/* Optional I2C management interface of the AC300 (needed on H616) */
++	i2c_np = of_parse_phandle(dev->of_node, "allwinner,ac300-i2c", 0);
++	if (i2c_np) {
++		priv->i2c = of_find_i2c_device_by_node(i2c_np);
++		of_node_put(i2c_np);
++		if (!priv->i2c)
++			return dev_err_probe(dev, -EPROBE_DEFER,
++					     "AC300 I2C device not ready\n");
++	}
++
+ 	priv->ephy_clk = devm_clk_get_optional_enabled(dev, "ephy");
+ 	if (IS_ERR(priv->ephy_clk))
+ 		return dev_err_probe(dev, PTR_ERR(priv->ephy_clk),
+@@ -276,12 +377,28 @@
+ 		}
+ 	}
+ 
++	if (priv->i2c) {
++		/* Take the whole AC300 out of reset (it powers up held in reset) */
++		ret = ac300_i2c_write(priv, AC300_I2C_SYS_CONTROL, 0);
++		if (!ret)
++			ret = ac300_i2c_write(priv, AC300_I2C_SYS_CONTROL, 1);
++		if (ret) {
++			put_device(&priv->i2c->dev);
++			return dev_err_probe(dev, ret, "AC300 I2C access failed\n");
++		}
++		dev_info(dev, "AC300 enabled over I2C (%s)\n", dev_name(&priv->i2c->dev));
++	}
++
+ 	return ac300_phy_enable(phydev);
+ }
+ 
+ static void ac300_phy_remove(struct phy_device *phydev)
+ {
++	struct ac300_phy_priv *priv = phydev->priv;
++
+ 	ac300_phy_disable(phydev);
++	if (priv->i2c)
++		put_device(&priv->i2c->dev);
+ }
+ 
+ static int ac300_phy_suspend(struct phy_device *phydev)
+@@ -318,10 +435,11 @@
+ 				      const struct phy_driver *phydrv)
+ {
+ 	/* Bind only if the device tree node specifically declares the AC300 compatible string */
+-	if (phydev->mdio.dev.of_node &&
+-	    of_device_is_compatible(phydev->mdio.dev.of_node, "allwinner,sun50i-h618-ac300-ephy")) {
++	struct device_node *np = phydev->mdio.dev.of_node;
++
++	if (np && (of_device_is_compatible(np, "allwinner,sun50i-h618-ac300-ephy") ||
++		   of_device_is_compatible(np, "allwinner,sun50i-h616-ac300-ephy")))
+ 		return 1;
+-	}
+ 	return 0;
+ }
+ 
