@@ -1,0 +1,66 @@
+diff --git a/tools/modules/functions/module_install_engine.sh b/tools/modules/functions/module_install_engine.sh
+index a36e3f6e..f304dbf6 100644
+--- a/tools/modules/functions/module_install_engine.sh
++++ b/tools/modules/functions/module_install_engine.sh
+@@ -347,22 +347,50 @@ install_apply_partitions() {
+ 	done <<<"$plan"
+ 	[[ -n "$table" && ${#parts[@]} -gt 0 ]] || { install_log ERR "apply_partitions: empty plan"; return "$INSTALL_EX_PARTITION"; }
+ 
+-	# Rockchip parks per-unit data in sectors 7168-16383: vendor storage (MACs,
+-	# serial) tagged "DVKR" at 7168, secure storage (HDCP/DRM keys) tagged
+-	# "SSKR" at 8192. Nothing recreates either. Keep that window only when it
+-	# is in use, so any other target is cleared exactly as before.
++	# Per-unit data that vendors park in the first 10MiB, which nothing
++	# recreates once it is wiped. Keep each window only when its magic is
++	# there, so any other target is cleared exactly as before.
++	# - Rockchip, sectors 7168-16383: vendor storage (MACs, serial) tagged
++	#   "DVKR" at 7168, secure storage (HDCP/DRM keys) tagged "SSKR" at 8192.
++	# - Allwinner, sectors 12288-14335 (6-7MiB): "secure storage" with the
++	#   factory MACs, serial and keys, read by the vendor u-boot (and by
++	#   mainline u-boot with CONFIG_SUNXI_SECURE_STORAGE_MAC). Item 1 starts
++	#   at 6MiB+8KiB with magic 0x17253948, its backup copy 4KiB later.
+ 	# tr -d '\0' only strips what bash would discard anyway: on a device without
+ 	# the magics those 4 bytes are usually NULs, and the bare substitution makes
+ 	# bash print "ignored null byte in input" over the installer dialog.
+-	local keep_window="no"
+-	[[ "$(dd if="$device" bs=1 skip=$(( 7168 * 512 )) count=4 2>/dev/null | tr -d '\0')" == "DVKR" ]] && keep_window="yes"
+-	[[ "$(dd if="$device" bs=1 skip=$(( 8192 * 512 )) count=4 2>/dev/null | tr -d '\0')" == "SSKR" ]] && keep_window="yes"
++	local -a keep=()	# "first_sector sector_count", sorted by first sector
++	if [[ "$(dd if="$device" bs=1 skip=$(( 7168 * 512 )) count=4 2>/dev/null | tr -d '\0')" == "DVKR" ]] \
++		|| [[ "$(dd if="$device" bs=1 skip=$(( 8192 * 512 )) count=4 2>/dev/null | tr -d '\0')" == "SSKR" ]]; then
++		install_log INFO "apply_partitions: keeping Rockchip reserved sectors 7168-16383 on $device"
++		keep+=("7168 9216")
++	fi
++	local magic off
++	for off in 16 24; do
++		magic="$(dd if="$device" bs=512 skip=$(( 12288 + off )) count=1 2>/dev/null | od -An -tx1 -N4 | tr -d ' \n')"
++		if [[ "$magic" == "48392517" ]]; then
++			install_log INFO "apply_partitions: keeping Allwinner secure storage sectors 12288-14335 on $device"
++			keep+=("12288 2048")
++			break
++		fi
++	done
+ 
+ 	wipefs -aq "$device" >>"$INSTALL_LOG" 2>&1 || true
+-	if [[ "$keep_window" == "yes" ]]; then
+-		install_log INFO "apply_partitions: keeping Rockchip reserved sectors 7168-16383 on $device"
+-		dd if=/dev/zero of="$device" bs=512 count=7168 conv=notrunc >>"$INSTALL_LOG" 2>&1 || true
+-		dd if=/dev/zero of="$device" bs=512 seek=16384 count=4096 conv=notrunc >>"$INSTALL_LOG" 2>&1 || true
++	if (( ${#keep[@]} )); then
++		# Zero the gaps between the kept windows, up to the old 10MiB limit.
++		local pos=0 first count range
++		for range in "${keep[@]}"; do
++			read -r first count <<<"$range"
++			if (( first > pos )); then
++				dd if=/dev/zero of="$device" bs=512 seek="$pos" count=$(( first - pos )) conv=notrunc >>"$INSTALL_LOG" 2>&1 || true
++			fi
++			if (( first + count > pos )); then
++				pos=$(( first + count ))
++			fi
++		done
++		if (( pos < 20480 )); then
++			dd if=/dev/zero of="$device" bs=512 seek="$pos" count=$(( 20480 - pos )) conv=notrunc >>"$INSTALL_LOG" 2>&1 || true
++		fi
+ 	else
+ 		dd if=/dev/zero of="$device" bs=1M count=10 conv=notrunc >>"$INSTALL_LOG" 2>&1 || true
+ 	fi
