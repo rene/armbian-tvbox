@@ -13,9 +13,9 @@ Supported:
 - Front panel clock (FD6551)
 - IR remote
 - Factory MAC addresses from the eMMC secure storage
+- HDMI output (with Audio)
 
 Suspend is disabled, because nothing can wake the box again.
-HDMI and audio are not tested.
 
 ## Build
 
